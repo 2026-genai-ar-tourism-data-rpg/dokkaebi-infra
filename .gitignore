@@ -1,0 +1,20 @@
+# [v1] dokkaebi-infra .gitignore (base-pipeline/kys/v1, 2026-06-10)
+
+# --- env / 시크릿 (예시는 추적) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.tfvars
+secrets/
+
+# --- Terraform (사용 시) ---
+.terraform/
+*.tfstate
+*.tfstate.*
+
+# --- OS / IDE ---
+.DS_Store
+.vscode/
+.idea/

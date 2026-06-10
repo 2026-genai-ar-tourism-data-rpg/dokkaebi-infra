@@ -1,0 +1,80 @@
+# [v1] 로컬 풀스택 docker-compose (base-pipeline/kys/v1, 2026-06-10)
+# pipeline: 배포/로컬 — 핫패스(ai)+pg+redis 한 번에 기동 (아키텍처 9절)
+# 전제: 레포들이 형제 폴더로 클론됨 (../dokkaebi-ai, ../dokkaebi-server)
+# 실행: dokkaebi-infra/ 에서  docker compose up
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: dokkaebi
+      POSTGRES_PASSWORD: dokkaebi
+      POSTGRES_DB: dokkaebi
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [dokkaebi]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dokkaebi"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    image: redis:7
+    ports:
+      - "6379:6379"
+    networks: [dokkaebi]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  ai:
+    build: ../dokkaebi-ai            # 형제 폴더의 Dockerfile
+    env_file:
+      - ../dokkaebi-ai/.env          # DOKKAEBI_* (없으면 cp .env.example .env)
+    environment:
+      - DOKKAEBI_ENV=local
+      # 네트워크 내부 접속은 서비스명(host)으로
+      - DOKKAEBI_DATABASE_URL=postgresql://dokkaebi:dokkaebi@postgres:5432/dokkaebi
+      - DOKKAEBI_REDIS_URL=redis://redis:6379
+    ports:
+      - "8001:8001"
+    networks: [dokkaebi]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # TODO(정찬희/김예슬): dokkaebi-server 생기면 활성화
+  # server:
+  #   build: ../dokkaebi-server
+  #   env_file:
+  #     - ../dokkaebi-server/.env
+  #   environment:
+  #     - DATABASE_URL=postgresql://dokkaebi:dokkaebi@postgres:5432/dokkaebi
+  #     - REDIS_URL=redis://redis:6379
+  #     - AI_BASE_URL=http://ai:8001      # 내부에서 AI 호출 (서비스명)
+  #   ports:
+  #     - "8000:8000"
+  #   networks: [dokkaebi]
+  #   depends_on:
+  #     postgres:
+  #       condition: service_healthy
+  #     redis:
+  #       condition: service_healthy
+  #     ai:
+  #       condition: service_started
+
+# 명시적 네트워크 — 모든 서비스가 같은 브리지에 붙어 서비스명으로 통신
+# (postgres / redis / ai / server)
+networks:
+  dokkaebi:
+    driver: bridge
+
+volumes:
+  pgdata:

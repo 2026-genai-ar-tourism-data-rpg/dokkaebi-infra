@@ -1,0 +1,7 @@
+# [v1] Caddyfile — TLS 종단 + 리버스 프록시 (작성: kys, 2026-08-31)
+# 인증서는 Caddy가 Let's Encrypt로 자동 발급/갱신.
+# 전제: dokkaebi-api.yeseulkim.cloud A 레코드 → EC2 Elastic IP, 인바운드 80/443 오픈.
+
+dokkaebi-api.yeseulkim.cloud {
+    reverse_proxy server:8000
+}

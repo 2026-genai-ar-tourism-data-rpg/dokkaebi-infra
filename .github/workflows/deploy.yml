@@ -1,0 +1,39 @@
+# ============================================================
+# [v1] deploy.yml — infra(main) 변경 시 EC2에 compose/Caddy 반영
+# pipeline: 인프라 / CI-CD
+# 구현(요약): main push → SSH로 EC2 접속 → infra 레포 main 동기화 →
+#            compose 전체 up -d (변경된 정의만 재생성) → Caddyfile 리로드.
+#            시크릿: DEPLOY_HOST, DEPLOY_SSH_KEY (org 레벨 권장).
+# 구현일: 2026-08-31 | 작성: kys (deploy-cicd/kys/v1)
+# ============================================================
+name: deploy-infra
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-ec2        # ai/server/infra 배포가 EC2에서 겹치지 않게 직렬화
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Apply infra changes on EC2
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ubuntu
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          command_timeout: 20m
+          script: |
+            set -e
+            cd ~/dokkaebi/dokkaebi-infra
+            git fetch origin main
+            git reset --hard origin/main
+            docker compose -f docker-compose.prod.yml up -d
+            docker compose -f docker-compose.prod.yml exec -T caddy \
+              caddy reload --config /etc/caddy/Caddyfile
+            curl -sf https://dokkaebi-api.yeseulkim.cloud/v1/health

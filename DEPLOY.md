@@ -7,6 +7,23 @@
 
 ---
 
+## ✅ 실배포 현황 (2026-08-31 완료)
+
+| 항목 | 값 |
+|---|---|
+| EC2 | `i-0e095c0a24ec30e15` (t3.medium, 서울, Ubuntu 24.04, 30GB gp3) — AWS 프로파일 `deploy` (계정 894831047310) |
+| Elastic IP | `3.37.85.193` |
+| 도메인 | `https://dokkaebi-api.yeseulkim.cloud` (Route 53, TLS 자동발급 확인) |
+| 보안그룹 | `dokkaebi-sg` — 80/443 전체, **22는 김예슬 IP(1.238.129.195)만** → IP 바뀌면 콘솔에서 수정 |
+| SSH 키 | `~/.ssh/dokkaebi-ec2` (본인 접속용) · `~/.ssh/dokkaebi-gha` (Actions 배포용, authorized_keys 등록됨) |
+| Secrets | `DEPLOY_HOST`/`DEPLOY_SSH_KEY` — org 권한 없어 **레포별 등록** (ai·server·infra 3곳) |
+| 검증 | `/v1/health` 200 + 게스트 로그인(토큰 발급) 성공. 스택 5개 전부 Up |
+| EC2 체크아웃 | ai=dev, server·infra=`deploy-cicd/kys/v1` (PR 머지 전 임시) → main 머지 후 첫 CI 실행이 main으로 정렬 |
+
+⚠️ 첫 빌드에서 server Dockerfile 수정 필요했음: better-sqlite3(typeorm peer)가 `--omit=dev`에도 설치되어 python3/make/g++ 추가 (PR #16에 포함).
+
+---
+
 ## 0. 전체 그림
 
 ```

@@ -14,7 +14,7 @@
 | EC2 | `i-0e095c0a24ec30e15` (t3.medium, 서울, Ubuntu 24.04, 30GB gp3) — AWS 프로파일 `deploy` (계정 894831047310) |
 | Elastic IP | `3.37.85.193` |
 | 도메인 | `https://dokkaebi-api.yeseulkim.cloud` (Route 53, TLS 자동발급 확인) |
-| 보안그룹 | `dokkaebi-sg` — 80/443 전체, **22는 김예슬 IP(1.238.129.195)만** → IP 바뀌면 콘솔에서 수정 |
+| 보안그룹 | `dokkaebi-sg`(`sg-04075e0ba91310e20`) — 80/443 전체, **22는 김예슬 IP만**(IP 바뀌면 콘솔/CLI로 추가). Actions 러너는 워크플로우가 자기 IP를 **배포 중에만** 열었다 닫음(§4.5) |
 | SSH 키 | `~/.ssh/dokkaebi-ec2` (본인 접속용) · `~/.ssh/dokkaebi-gha` (Actions 배포용, authorized_keys 등록됨) |
 | Secrets | `DEPLOY_HOST`/`DEPLOY_SSH_KEY` — org 권한 없어 **레포별 등록** (ai·server·infra 3곳) |
 | 검증 | `/v1/health` 200 + 게스트 로그인(토큰 발급) 성공. 스택 5개 전부 Up |
@@ -263,10 +263,38 @@ PG_PASSWORD=<openssl rand -hex 16>
 
 ### 셋업 (1회)
 
-- [ ] GitHub **org 레벨 Secrets** 등록 (Settings → Secrets and variables → Actions):
+- [x] GitHub Secrets 등록 — org 권한이 없어 **세 레포에 각각** 등록 (Settings → Secrets and variables → Actions):
   - `DEPLOY_HOST` = EC2 Elastic IP
   - `DEPLOY_SSH_KEY` = 배포 전용 ed25519 개인키 (`ssh-keygen -t ed25519 -f deploy_key -N ""` 로 새로 만들고, 공개키를 EC2 `~/.ssh/authorized_keys`에 추가. 기존 .pem 재사용보다 안전)
+  - `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` = 보안그룹 규칙을 넣고 뺄 수 있는 IAM 키 (아래 "SG 동적 개방")
 - [ ] EC2에서 GitHub clone용 인증(사설 레포면 fine-grained PAT 또는 deploy key) 설정 — 워크플로우의 `git fetch`가 동작해야 함
+
+### SG 동적 개방 — 러너 IP를 배포 중에만 22포트에 허용 (2026-09-04, v2)
+
+`dokkaebi-sg`의 22포트는 김예슬 IP만 열려 있는데 GitHub Actions 러너는 매번 다른 공인 IP에서 접속하므로
+첫 자동 배포(ai #53)가 `dial tcp :22: i/o timeout`으로 실패했다. 22를 전체 개방하는 대신 워크플로우가:
+
+1. `curl checkip.amazonaws.com`으로 러너 IP 확인 → `authorize-security-group-ingress`로 `<IP>/32`를 `gha-<run_id>` 설명으로 추가
+   (이전 실행이 죽어 남은 `gha-*` 규칙이 있으면 먼저 회수)
+2. `appleboy/ssh-action`으로 배포
+3. `if: always()` 단계에서 해당 규칙 `revoke` — 실패해도 SG는 원상복구
+
+세 워크플로우가 `concurrency: deploy-ec2`로 직렬화되므로 규칙 추가/회수가 서로 겹치지 않는다.
+
+현재 `AWS_ACCESS_KEY_ID`에는 김예슬 `deploy` 프로파일 키가 들어가 있다(계정에 IAM 생성 권한이 없어 전용 유저를 못 만듦).
+**콘솔(관리자)로 아래 최소권한 전용 유저를 만들면 그 키로 교체할 것**:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": "ec2:DescribeSecurityGroupRules", "Resource": "*" },
+    { "Effect": "Allow",
+      "Action": ["ec2:AuthorizeSecurityGroupIngress", "ec2:RevokeSecurityGroupIngress"],
+      "Resource": "arn:aws:ec2:ap-northeast-2:894831047310:security-group/sg-04075e0ba91310e20" }
+  ]
+}
+```
 
 ### 브랜치·DB 정책 (개발 단계)
 

@@ -26,7 +26,7 @@ usage() {
 서비스 (생략하면 server+ai 동시)
   server        게임 서버(NestJS)   ※ 404 등 4xx는 여기 안 남는다
   ai            AI 백엔드(FastAPI)  — 시나리오 생성·LLM 호출이 보인다
-  caddy         리버스 프록시       ※ 액세스 로그가 꺼져 있으면 기동 로그뿐
+  caddy         리버스 프록시       — 모든 요청의 경로·상태코드·클라이언트IP
   postgres      DB
   redis         캐시
   all           전부
@@ -46,7 +46,8 @@ usage() {
 예시
   ./scripts/logs.sh                      # server+ai 실시간
   ./scripts/logs.sh ai -s 1h             # AI 최근 1시간부터 따라붙기
-  ./scripts/logs.sh server -g verify -1  # verify 관련만 한 번 출력
+  ./scripts/logs.sh caddy                # 들어오는 요청 전부 실시간
+  ./scripts/logs.sh caddy -g verify-location -n 500 -1   # 도착 인증 요청만
   ./scripts/logs.sh psql "SELECT * FROM quest_runs ORDER BY started_at DESC LIMIT 5;"
 USAGE
 }
@@ -58,15 +59,65 @@ to_kst() {
   python3 -c '
 import sys, re
 from datetime import datetime, timedelta
-PAT = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})")
+# 소수점 이하와 Z까지 통째로 먹어치운다 — 안 그러면 "15:07:16KST.080526999Z"가 된다.
+PAT = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:[.,]\d+)?Z?")
 def shift(m):
     try:
         dt = datetime.strptime(m.group(1) + " " + m.group(2), "%Y-%m-%d %H:%M:%S") + timedelta(hours=9)
     except ValueError:
         return m.group(0)
-    return dt.strftime("%m-%d %H:%M:%S") + "\033[2mKST\033[0m"
+    return dt.strftime("%m-%d %H:%M:%S")
+# 한 줄에 docker 프리픽스와 앱 로거 시각이 둘 다 있을 수 있다. 하나만 바꾸면
+# KST와 UTC가 한 줄에 섞여 더 헷갈리므로 전부 바꾸고, 나란히 같은 값이 되면 접는다.
+DUP = re.compile(r"(\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+\1(?=\s|$)")
+
+# NestJS는 자체 포맷으로 한 번 더 찍는다: "08/31/2026, 1:41:07 PM".
+# 이것만 UTC로 남으면 KST 프리픽스와 한 줄에 섞여 시각을 두 번 읽게 된다.
+NEST = re.compile(r"(\d{2})/(\d{2})/(\d{4}), (\d{1,2}:\d{2}:\d{2}) (AM|PM)")
+def shift_nest(m):
+    try:
+        dt = datetime.strptime(f"{m.group(3)}-{m.group(1)}-{m.group(2)} {m.group(4)} {m.group(5)}",
+                               "%Y-%m-%d %I:%M:%S %p") + timedelta(hours=9)
+    except ValueError:
+        return m.group(0)
+    return dt.strftime("%m-%d %H:%M:%S")
+
 for line in sys.stdin:
-    sys.stdout.write(PAT.sub(shift, line, count=1))
+    line = NEST.sub(shift_nest, PAT.sub(shift, line))
+    sys.stdout.write(DUP.sub(r"\1", line))
+    sys.stdout.flush()
+' 2>/dev/null
+}
+
+# Caddy 액세스 로그는 JSON 한 줄이 화면을 가득 채운다. 눈으로 훑을 수 있게 접는다:
+#   16:36:25  118.235.14.91  POST /v1/runs/…/verify-location  404  2ms
+# 액세스 로그가 아닌 줄(기동·TLS 갱신 등)은 그대로 흘려보낸다.
+fmt_caddy() {
+  python3 -c '
+import sys, os, json
+from datetime import datetime, timedelta
+SHIFT = int(os.environ.get("TZSHIFT", "9"))   # -u 로 UTC 보기를 고르면 0
+C = {2:"\033[32m", 3:"\033[36m", 4:"\033[33m", 5:"\033[31m"}   # 2xx 초록 3xx 청록 4xx 노랑 5xx 빨강
+OFF, DIM = "\033[0m", "\033[2m"
+for line in sys.stdin:
+    i = line.find("{")
+    if i == -1:
+        sys.stdout.write(line); sys.stdout.flush(); continue
+    try:
+        d = json.loads(line[i:])
+    except Exception:
+        sys.stdout.write(line); sys.stdout.flush(); continue
+    if not str(d.get("logger","")).startswith("http.log.access"):
+        sys.stdout.write(line); sys.stdout.flush(); continue
+    r  = d.get("request", {})
+    ts = datetime.utcfromtimestamp(d.get("ts", 0)) + timedelta(hours=SHIFT)
+    st = int(d.get("status", 0))
+    ms = d.get("duration", 0) * 1000
+    ua = (r.get("headers", {}).get("User-Agent") or [""])[0][:28]
+    sys.stdout.write("{} {}{:<15}{} {:<6} {:<52} {}{:>3}{} {:>6.0f}ms {}{}{}\n".format(
+        ts.strftime("%m-%d %H:%M:%S"), DIM, r.get("client_ip",""), OFF,
+        r.get("method",""), (r.get("uri","") or "")[:52],
+        C.get(st//100, ""), st, OFF, ms, DIM, ua, OFF))
     sys.stdout.flush()
 ' 2>/dev/null
 }
@@ -151,10 +202,13 @@ echo "${DIM}▶ ${SERVICES:-전체} | tail=$TAIL${SINCE:+ since=$SINCE}${PATTERN
 # -t 로 TTY를 잡아야 Ctrl+C 가 원격 docker 까지 전달돼 세션이 남지 않는다.
 run() { ssh -t "$HOST" "cd $REMOTE_DIR && $COMPOSE logs $ARGS $SERVICES" 2>/dev/null; }
 
+# grep은 포매팅 전(원본 JSON)에 건다 — 접고 나면 사라지는 필드까지 찾을 수 있게.
+# fmt_caddy는 액세스 로그가 아닌 줄을 그대로 통과시키므로 항상 끼워도 안전하다.
+export TZSHIFT=$([ "$KST" -eq 1 ] && echo 9 || echo 0)
 if [ -n "$PATTERN" ]; then
-  if [ "$KST" -eq 1 ]; then run | grep --line-buffered -i "$PATTERN" | to_kst
-  else                       run | grep --line-buffered -i "$PATTERN"; fi
+  if [ "$KST" -eq 1 ]; then run | grep --line-buffered -i "$PATTERN" | fmt_caddy | to_kst
+  else                       run | grep --line-buffered -i "$PATTERN" | fmt_caddy; fi
 else
-  if [ "$KST" -eq 1 ]; then run | to_kst
-  else                       run; fi
+  if [ "$KST" -eq 1 ]; then run | fmt_caddy | to_kst
+  else                       run | fmt_caddy; fi
 fi

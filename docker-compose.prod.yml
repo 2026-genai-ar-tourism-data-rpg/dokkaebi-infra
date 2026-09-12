@@ -70,6 +70,11 @@ services:
       - caddydata:/data
     networks: [dokkaebi]
     restart: unless-stopped
+    # Caddyfile v2에서 액세스 로그를 켰다(요청 1건 = 1줄). json-file 드라이버는
+    # 기본이 무제한이라 그대로 두면 30GB 디스크를 언젠가 채운다 — 상한 100MB.
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
 
 networks:
   dokkaebi: { driver: bridge }

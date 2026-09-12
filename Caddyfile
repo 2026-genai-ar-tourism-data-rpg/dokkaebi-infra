@@ -1,7 +1,21 @@
 # [v1] Caddyfile — TLS 종단 + 리버스 프록시 (작성: kys, 2026-08-31)
 # 인증서는 Caddy가 Let's Encrypt로 자동 발급/갱신.
 # 전제: dokkaebi-api.yeseulkim.cloud A 레코드 → EC2 Elastic IP, 인바운드 80/443 오픈.
+# ------------------------------------------------------------
+# [v2] 액세스 로그 활성화 (2026-09-12, kys)
+# 왜: 앱이 보낸 요청을 서버에서 추적할 방법이 없었다. NestJS는 404 같은 4xx를
+#     로그에 남기지 않고, 404는 DB에도 흔적이 없다. 그래서 "폰이 프로덕션에
+#     붙어 있는지"조차 패킷을 떠서 추정해야 했고 오판도 했다.
+#     이제 요청 1건마다 경로·상태코드·클라이언트IP가 남는다.
+# 보는 법: dokkaebi-infra/scripts/logs.sh caddy        (사람이 읽기 좋게 정리해 출력)
+#          ./scripts/logs.sh caddy -g verify-location  (특정 경로만)
+# 주의: stdout으로 내보내 docker json-file 드라이버가 받는다. 무제한 증가를 막으려고
+#       compose의 caddy 서비스에 logging 상한(20m×5)을 걸어뒀다.
 
 dokkaebi-api.yeseulkim.cloud {
-    reverse_proxy server:8000
+	log {
+		output stdout
+		format json
+	}
+	reverse_proxy server:8000
 }

@@ -1,0 +1,75 @@
+# ============================================================
+# [v2] deploy.yml — infra(main) 변경 시 EC2에 compose/Caddy 반영
+# pipeline: 인프라 / CI-CD
+# 구현(요약): main push → 러너 공인 IP를 SG 22포트에 잠시 허용 → SSH로 EC2 접속 →
+#            infra 레포 main 동기화 → compose 전체 up -d (변경된 정의만 재생성) → Caddyfile 리로드
+#            → 성공/실패 무관하게 SG 규칙 회수.
+#            시크릿(레포별): DEPLOY_HOST, DEPLOY_SSH_KEY, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+# 구현일: 2026-08-31 | v2 2026-09-04: SG 동적 개방 추가
+#            (Actions 러너 IP가 매번 달라 22포트에서 "dial tcp :22: i/o timeout" 나던 문제)
+# 작성: kys (deploy-cicd/kys/v1)
+# ============================================================
+name: deploy-infra
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-ec2        # ai/server/infra 배포가 EC2에서 겹치지 않게 직렬화
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-northeast-2
+  SG_ID: sg-04075e0ba91310e20    # dokkaebi-sg — EC2 인바운드 보안그룹
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+    steps:
+      - name: Open SSH — allow this runner's IP on port 22
+        id: sg
+        run: |
+          set -e
+          ip=$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')
+          echo "runner ip: $ip"
+          # 이전 실행이 중간에 죽어 회수되지 못한 gha-* 규칙이 있으면 먼저 정리
+          stale=$(aws ec2 describe-security-group-rules \
+            --filters Name=group-id,Values="$SG_ID" \
+            --query "SecurityGroupRules[?IsEgress==\`false\` && FromPort==\`22\` && starts_with(Description||'', 'gha-')].SecurityGroupRuleId" \
+            --output text)
+          if [ -n "$stale" ]; then
+            echo "revoking stale rules: $stale"
+            aws ec2 revoke-security-group-ingress --group-id "$SG_ID" --security-group-rule-ids $stale
+          fi
+          aws ec2 authorize-security-group-ingress --group-id "$SG_ID" \
+            --ip-permissions "IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=$ip/32,Description=gha-${{ github.run_id }}}]"
+          echo "cidr=$ip/32" >> "$GITHUB_OUTPUT"
+          sleep 5   # SG 반영 대기
+
+      - name: Apply infra changes on EC2
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ubuntu
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          command_timeout: 20m
+          script: |
+            set -e
+            cd ~/dokkaebi/dokkaebi-infra
+            git fetch origin main
+            git reset --hard origin/main
+            docker compose -f docker-compose.prod.yml up -d
+            docker compose -f docker-compose.prod.yml exec -T caddy \
+              caddy reload --config /etc/caddy/Caddyfile
+            curl -sf https://dokkaebi-api.yeseulkim.cloud/v1/health
+
+      - name: Close SSH — revoke this runner's rule (always)
+        if: always() && steps.sg.outputs.cidr != ''
+        run: |
+          aws ec2 revoke-security-group-ingress --group-id "$SG_ID" \
+            --protocol tcp --port 22 --cidr "${{ steps.sg.outputs.cidr }}"

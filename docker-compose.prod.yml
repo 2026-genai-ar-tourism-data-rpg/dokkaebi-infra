@@ -1,0 +1,84 @@
+# ============================================================
+# [v1] docker-compose.prod.yml — EC2 프로덕션/팀 dev 서버 (Caddy TLS 포함)
+# pipeline: 인프라 / 배포 (EC2 1대 + compose)
+# 구현(요약): ai+server+pg+redis 내부망 + Caddy(:80/:443)만 외부 노출.
+#            형제 폴더(../dokkaebi-ai, ../dokkaebi-server) 클론 전제, 배포 브랜치 main.
+#            PG_PASSWORD 는 이 폴더의 .env 에서 주입 (커밋 금지).
+# 구현일: 2026-08-31 | 작성: kys (deploy-cicd/kys/v1)
+# ============================================================
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: dokkaebi
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+      POSTGRES_DB: dokkaebi
+    volumes: [pgdata:/var/lib/postgresql/data]
+    networks: [dokkaebi]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dokkaebi"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    image: redis:7
+    volumes: [redisdata:/data]
+    networks: [dokkaebi]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  ai:
+    build: ../dokkaebi-ai
+    env_file: [../dokkaebi-ai/.env]
+    environment:
+      - DOKKAEBI_ENV=prod
+      - DOKKAEBI_CACHE_BACKEND=redis
+      - DOKKAEBI_DATABASE_URL=postgresql://dokkaebi:${PG_PASSWORD}@postgres:5432/dokkaebi
+      - DOKKAEBI_REDIS_URL=redis://redis:6379
+    networks: [dokkaebi]
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  server:
+    build: ../dokkaebi-server
+    env_file: [../dokkaebi-server/.env]
+    environment:
+      - DATABASE_URL=postgresql://dokkaebi:${PG_PASSWORD}@postgres:5432/dokkaebi
+      - REDIS_URL=redis://redis:6379
+      - AI_BASE_URL=http://ai:8001
+    networks: [dokkaebi]
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      ai: { condition: service_started }
+
+  caddy:
+    image: caddy:2
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+    networks: [dokkaebi]
+    restart: unless-stopped
+    # Caddyfile v2에서 액세스 로그를 켰다(요청 1건 = 1줄). json-file 드라이버는
+    # 기본이 무제한이라 그대로 두면 30GB 디스크를 언젠가 채운다 — 상한 100MB.
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+networks:
+  dokkaebi: { driver: bridge }
+volumes:
+  pgdata:
+  redisdata:
+  caddydata:
